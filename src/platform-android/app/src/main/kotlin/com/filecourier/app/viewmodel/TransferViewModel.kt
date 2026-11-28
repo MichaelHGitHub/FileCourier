@@ -1,30 +1,30 @@
 package com.filecourier.app.viewmodel
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.filecourier.app.data.AppDatabase
 import com.filecourier.app.data.SettingsRepository
 import com.filecourier.app.data.TransferHistoryRecord
+import com.filecourier.app.service.TransferForegroundService
 import com.filecourier.network.TransferManager
 import com.filecourier.network.models.TransferRequestHeader
-import android.content.ClipboardManager
-import android.content.Context
-import android.net.Uri
-import android.media.MediaScannerConnection
-import android.widget.Toast
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.FileOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
-import com.filecourier.app.service.TransferForegroundService
 
 sealed class IncomingRequestState {
     object Idle : IncomingRequestState()
@@ -35,6 +35,20 @@ sealed class IncomingRequestState {
     ) : IncomingRequestState()
 }
 
+sealed class TransferProgressState {
+    object Idle : TransferProgressState()
+    data class Active(
+        val transferId: String = "",
+        val direction: String, // "Sending" or "Receiving"
+        val currentFileName: String,
+        val currentFileIndex: Int = 1,
+        val totalFiles: Int = 1,
+        val bytesTransferred: Long = 0L,
+        val totalBytes: Long = 0L,
+        val progress: Float = 0f,
+    ) : TransferProgressState()
+}
+
 class TransferViewModel(application: Application) : AndroidViewModel(application) {
     private val transferManager = TransferManager()
     private val settingsRepo = SettingsRepository(application)
@@ -42,6 +56,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private val _incomingRequest = MutableStateFlow<IncomingRequestState>(IncomingRequestState.Idle)
     val incomingRequest: StateFlow<IncomingRequestState> = _incomingRequest.asStateFlow()
+
+    private val _transferProgress = MutableStateFlow<TransferProgressState>(TransferProgressState.Idle)
+    val transferProgress: StateFlow<TransferProgressState> = _transferProgress.asStateFlow()
 
     private var currentReceivingFile: File? = null
     private var currentOutputStream: FileOutputStream? = null
@@ -72,6 +89,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     private fun startListeningForTransfers() {
         viewModelScope.launch {
+            var receivingTotalBytes = 0L
+            var receivingTotalFiles = 1
+            var receivingAccumulatedBytes = 0L
+            var receivingCurrentFileIndex = 1
+            var receivingHeaderFiles: List<com.filecourier.network.models.FileItem>? = null
+
             transferManager.startListening(
                 port = 45455,
                 onIncomingRequest = { header ->
@@ -111,6 +134,25 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     if (accepted) {
                         currentTransferId = tid
                         incrementActiveTransfers()
+
+                        if (files.isNotEmpty()) {
+                            receivingHeaderFiles = files
+                            receivingTotalBytes = files.sumOf { it.FileSize }
+                            receivingTotalFiles = files.size
+                            receivingAccumulatedBytes = 0L
+                            receivingCurrentFileIndex = 1
+
+                            _transferProgress.value = TransferProgressState.Active(
+                                transferId = tid,
+                                direction = "Receiving",
+                                currentFileName = files.first().FileName,
+                                currentFileIndex = 1,
+                                totalFiles = receivingTotalFiles,
+                                bytesTransferred = 0L,
+                                totalBytes = receivingTotalBytes,
+                                progress = 0f,
+                            )
+                        }
                     } else {
                         historyDao.updateStatus(tid, "Cancelled")
                     }
@@ -121,7 +163,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         try {
                             if (currentReceivingFile?.name != fileName) {
                                 currentOutputStream?.close()
-                                var baseDir = settingsRepo.getDefaultSaveLocationPath()
+                                val baseDir = settingsRepo.getDefaultSaveLocationPath()
                                 var downloadDir = File(baseDir)
                                 
                                 // Attempt to create the directory
@@ -178,6 +220,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                             }
                         }
                         
+                        val completedFile = receivingHeaderFiles?.find { it.FileName == fileName }
+                        if (completedFile != null) {
+                            receivingAccumulatedBytes += completedFile.FileSize
+                            if (receivingCurrentFileIndex < receivingTotalFiles) {
+                                receivingCurrentFileIndex++
+                            }
+                        }
+
                         // Trigger media scan to make file visible in Gallery/File Managers
                         savedFile?.let { file ->
                             MediaScannerConnection.scanFile(
@@ -201,6 +251,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         Log.e("TransferViewModel", "Error closing stream for $fileName", e)
                     }
                 },
+                onProgress = { fileName, bytesReceived, fileTotalBytes ->
+                    val overallTransferred = receivingAccumulatedBytes + bytesReceived
+                    val totalSize = receivingTotalBytes
+                    val progress = if (totalSize > 0) (overallTransferred.toFloat() / totalSize).coerceIn(0f, 1f) else 0f
+
+                    _transferProgress.value = TransferProgressState.Active(
+                        transferId = currentTransferId ?: "",
+                        direction = "Receiving",
+                        currentFileName = fileName,
+                        currentFileIndex = receivingCurrentFileIndex,
+                        totalFiles = receivingTotalFiles,
+                        bytesTransferred = overallTransferred,
+                        totalBytes = totalSize,
+                        progress = progress,
+                    )
+                },
             ) { header ->
                 Log.d("TransferViewModel", "Transfer session completed for ${header.SenderName}")
                 activeTransfers.remove(header.SenderId)?.let { tid ->
@@ -209,6 +275,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         decrementActiveTransfers()
                     }
                 }
+                _transferProgress.value = TransferProgressState.Idle
             }
         }
     }
@@ -303,19 +370,35 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     return@launch
                 }
 
+                val totalSize = tempFiles.sumOf { it.length() }
+                val totalFilesCount = tempFiles.size
+                var sendingAccumulatedBytes = 0L
+                var sendingCurrentFileIndex = 1
+
+                _transferProgress.value = TransferProgressState.Active(
+                    transferId = tid,
+                    direction = "Sending",
+                    currentFileName = tempFiles.first().name,
+                    currentFileIndex = 1,
+                    totalFiles = totalFilesCount,
+                    bytesTransferred = 0L,
+                    totalBytes = totalSize,
+                    progress = 0f,
+                )
+
                 val record = TransferHistoryRecord(
                     transferId = tid,
                     counterpartyId = targetId,
                     counterpartyName = "Remote Device",
                     direction = "Sent",
                     itemName = tempFiles.first().name,
-                itemPath = tempFiles.first().absolutePath,
-                totalFiles = tempFiles.size,
-                totalSize = tempFiles.sumOf { it.length() },
-                timestamp = System.currentTimeMillis(),
-                status = "InProgress",
-            )
-            historyDao.insertOrUpdate(record)
+                    itemPath = tempFiles.first().absolutePath,
+                    totalFiles = tempFiles.size,
+                    totalSize = totalSize,
+                    timestamp = System.currentTimeMillis(),
+                    status = "InProgress",
+                )
+                historyDao.insertOrUpdate(record)
 
                 val header = TransferRequestHeader(
                     SenderId = settingsRepo.deviceId,
@@ -336,10 +419,29 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     header = header,
                     filesToTransfer = tempFiles,
                     onProgress = { fileName, sent, total -> 
-                        Log.d("TransferViewModel", "Progress for $fileName: $sent/$total")
+                        val overallTransferred = sendingAccumulatedBytes + sent
+                        val progress = if (totalSize > 0) (overallTransferred.toFloat() / totalSize).coerceIn(0f, 1f) else 0f
+
+                        _transferProgress.value = TransferProgressState.Active(
+                            transferId = tid,
+                            direction = "Sending",
+                            currentFileName = fileName,
+                            currentFileIndex = sendingCurrentFileIndex,
+                            totalFiles = totalFilesCount,
+                            bytesTransferred = overallTransferred,
+                            totalBytes = totalSize,
+                            progress = progress,
+                        )
                     },
                     onFileComplete = { fileName ->
                         Log.d("TransferViewModel", "Completed: $fileName")
+                        val finishedFile = tempFiles.find { it.name == fileName }
+                        if (finishedFile != null) {
+                            sendingAccumulatedBytes += finishedFile.length()
+                            if (sendingCurrentFileIndex < totalFilesCount) {
+                                sendingCurrentFileIndex++
+                            }
+                        }
                     },
                 ) { fileName ->
                     Log.e("TransferViewModel", "Failed: $fileName")
@@ -351,8 +453,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 Log.e("TransferViewModel", "Unexpected error in sendFilePayload", e)
                 historyDao.updateStatus(tid, "Failed")
             } finally {
+                _transferProgress.value = TransferProgressState.Idle
                 decrementActiveTransfers()
-                // In a production app, we should probably delete temp files after transfer
             }
         }
     }

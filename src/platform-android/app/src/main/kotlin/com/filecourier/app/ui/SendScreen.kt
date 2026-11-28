@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.filecourier.app.viewmodel.DiscoveryViewModel
+import com.filecourier.app.viewmodel.TransferProgressState
 import com.filecourier.app.viewmodel.TransferViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -27,6 +28,9 @@ fun SendScreen(
     onNavigateToDeviceSelection: () -> Unit,
 ) {
     val selectedPeer by discoveryViewModel.selectedPeer.collectAsState()
+    val transferProgress by transferViewModel.transferProgress.collectAsState()
+    val isTransferring = transferProgress is TransferProgressState.Active
+
     var textMessage by remember { mutableStateOf("") }
     val selectedFiles = remember { mutableStateListOf<Uri>() }
     
@@ -94,6 +98,7 @@ fun SendScreen(
                 onValueChange = { textMessage = it },
                 label = { Text("Enter text to send") },
                 modifier = Modifier.fillMaxWidth(),
+                enabled = !isTransferring,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Button(
@@ -109,7 +114,7 @@ fun SendScreen(
                         textMessage = "" // Clear after send
                     }
                 },
-                enabled = (selectedPeer != null) && textMessage.isNotBlank(),
+                enabled = !isTransferring && (selectedPeer != null) && textMessage.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Send Text")
@@ -126,7 +131,7 @@ fun SendScreen(
                 Text("Selected Files", style = MaterialTheme.typography.titleMedium)
                 TextButton(
                     onClick = { filePickerLauncher.launch("*/*") },
-                    enabled = selectedPeer != null,
+                    enabled = !isTransferring && selectedPeer != null,
                 ) {
                     Text("Add")
                 }
@@ -142,7 +147,10 @@ fun SendScreen(
                         ListItem(
                             headlineContent = { Text(uri.lastPathSegment ?: "Unknown file") },
                             trailingContent = {
-                                IconButton(onClick = { selectedFiles.remove(uri) }) {
+                                IconButton(
+                                    onClick = { selectedFiles.remove(uri) },
+                                    enabled = !isTransferring,
+                                ) {
                                     Icon(Icons.Default.Close, contentDescription = "Remove")
                                 }
                             },
@@ -187,13 +195,13 @@ fun SendScreen(
                         }
                     }
                 },
-                enabled = (selectedPeer != null) && (textMessage.isNotBlank() || selectedFiles.isNotEmpty()),
+                enabled = !isTransferring && (selectedPeer != null) && (textMessage.isNotBlank() || selectedFiles.isNotEmpty()),
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                 ),
             ) {
-                Text("Send")
+                Text(if (isTransferring) "Transferring..." else "Send")
             }
             
             if (selectedPeer == null) {

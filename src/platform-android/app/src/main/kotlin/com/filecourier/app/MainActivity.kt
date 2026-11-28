@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.filecourier.app.ui.components.ReceiveDialog
+import com.filecourier.app.ui.components.TransferProgressDialog
 import com.filecourier.app.ui.navigation.AppNavigation
 import com.filecourier.app.viewmodel.DiscoveryViewModel
 import com.filecourier.app.viewmodel.HistoryViewModel
@@ -54,6 +55,7 @@ class MainActivity : ComponentActivity() {
         
         setContent {
             val incomingRequestState by transferViewModel.incomingRequest.collectAsState()
+            val transferProgressState by transferViewModel.transferProgress.collectAsState()
 
             MaterialTheme {
                 Surface(
@@ -72,6 +74,11 @@ class MainActivity : ComponentActivity() {
                         ReceiveDialog(
                             incomingState = incomingRequestState,
                             transferViewModel = transferViewModel,
+                        )
+
+                        // Global overlay for active transfer progress
+                        TransferProgressDialog(
+                            progressState = transferProgressState,
                         )
                     }
                 }

@@ -120,6 +120,7 @@ class TransferManager {
         onIncomingRequest: suspend (header: TransferRequestHeader) -> Boolean,
         onFileChunkReceived: suspend (fileName: String, chunk: ByteArray) -> Unit,
         onFileComplete: suspend (fileName: String) -> Unit,
+        onProgress: (suspend (fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)? = null,
         onTransferComplete: suspend (header: TransferRequestHeader) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         var serverSocket: ServerSocket? = null
@@ -131,7 +132,7 @@ class TransferManager {
                 val clientSocket = serverSocket.accept()
                 // Launch a new coroutine for each incoming connection to avoid blocking
                 launch {
-                    handleIncomingClient(clientSocket, onIncomingRequest, onFileChunkReceived, onFileComplete, onTransferComplete)
+                    handleIncomingClient(clientSocket, onIncomingRequest, onFileChunkReceived, onFileComplete, onProgress, onTransferComplete)
                 }
             }
         } catch (e: Exception) {
@@ -146,6 +147,7 @@ class TransferManager {
         onIncomingRequest: suspend (header: TransferRequestHeader) -> Boolean,
         onFileChunkReceived: suspend (fileName: String, chunk: ByteArray) -> Unit,
         onFileComplete: suspend (fileName: String) -> Unit,
+        onProgress: (suspend (fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)? = null,
         onTransferComplete: suspend (header: TransferRequestHeader) -> Unit,
     ) = withContext(Dispatchers.IO) {
         try {
@@ -203,6 +205,7 @@ class TransferManager {
 
                     onFileChunkReceived(fileInfo.FileName, chunkData)
                     receivedForThisFile += chunkLen
+                    onProgress?.invoke(fileInfo.FileName, receivedForThisFile, fileInfo.FileSize)
                 }
                 if (!fileFailed) {
                     onFileComplete(fileInfo.FileName)
