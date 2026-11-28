@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using FileCourier.Core.Models;
 using FileCourier.Core.Networking;
 using FileCourier.Core.Storage;
@@ -121,6 +122,17 @@ public sealed partial class ReceiverViewModel : ObservableObject, IDisposable
     public void Deny(IncomingTransferEventArgs e)
     {
         e.SetDecision(false);
+        State = ReceiverState.Idle;
+        PendingTransfer = null;
+    }
+
+    [RelayCommand]
+    public void Cancel()
+    {
+        if (_activeTransferId.HasValue)
+        {
+            _tcp.CancelTransfer(_activeTransferId.Value);
+        }
         State = ReceiverState.Idle;
         PendingTransfer = null;
     }

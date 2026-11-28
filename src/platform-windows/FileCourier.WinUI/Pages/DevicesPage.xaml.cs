@@ -36,22 +36,17 @@ public sealed partial class DevicesPage : Page
 
         DeviceListView.ItemsSource = _deviceListVm.OnlineDevices;
 
-        // React to sender state changes
+        // React to sender state and progress changes
         _senderVm.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(SenderViewModel.State))
+            if (e.PropertyName == nameof(SenderViewModel.State) ||
+                e.PropertyName == nameof(SenderViewModel.ProgressPercent) ||
+                e.PropertyName == nameof(SenderViewModel.CurrentFileName) ||
+                e.PropertyName == nameof(SenderViewModel.SpeedDisplay) ||
+                e.PropertyName == nameof(SenderViewModel.EtaDisplay))
             {
                 dispatcherQueue.TryEnqueue(UpdateProgressOverlay);
-                dispatcherQueue.TryEnqueue(UpdateSendButtonState);
             }
-            else if (e.PropertyName == nameof(SenderViewModel.ProgressPercent))
-                dispatcherQueue.TryEnqueue(() =>
-                {
-                    TransferProgress.Value = _senderVm.ProgressPercent;
-                    ProgressFileName.Text = _senderVm.CurrentFileName;
-                    SpeedText.Text = _senderVm.SpeedDisplay;
-                    EtaText.Text = _senderVm.EtaDisplay;
-                });
         };
 
         // React to status text from device list
@@ -61,12 +56,18 @@ public sealed partial class DevicesPage : Page
                 dispatcherQueue.TryEnqueue(() => StatusText.Text = _deviceListVm.StatusMessage);
         };
 
-        // React to receiver state changes
+        // React to receiver state and progress changes
         _receiverVm = App.Services.GetRequiredService<ReceiverViewModel>();
         _receiverVm.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(ReceiverViewModel.State))
-                dispatcherQueue.TryEnqueue(UpdateSendButtonState);
+            if (e.PropertyName == nameof(ReceiverViewModel.State) ||
+                e.PropertyName == nameof(ReceiverViewModel.ProgressPercent) ||
+                e.PropertyName == nameof(ReceiverViewModel.CurrentFileName) ||
+                e.PropertyName == nameof(ReceiverViewModel.SpeedDisplay) ||
+                e.PropertyName == nameof(ReceiverViewModel.EtaDisplay))
+            {
+                dispatcherQueue.TryEnqueue(UpdateProgressOverlay);
+            }
         };
 
         UpdateSendButtonState();
@@ -265,7 +266,14 @@ public sealed partial class DevicesPage : Page
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
-        _senderVm.CancelCommand.Execute(null);
+        if (_senderVm.State is SenderState.WaitingForReceiver or SenderState.Transferring)
+        {
+            _senderVm.CancelCommand.Execute(null);
+        }
+        if (_receiverVm.State is ReceiverState.Receiving)
+        {
+            _receiverVm.CancelCommand.Execute(null);
+        }
     }
 
     private void RefreshButton_Click(object sender, RoutedEventArgs e)
@@ -307,7 +315,7 @@ public sealed partial class DevicesPage : Page
         bool isBusy = isReceiving || isSending;
 
         SendButton.IsEnabled = !isBusy && _senderVm.TargetDevice is not null && _selectedItems.Count > 0;
-        SendTextButton.IsEnabled = _senderVm.TargetDevice is not null && !string.IsNullOrWhiteSpace(TextPayloadBox.Text);
+        SendTextButton.IsEnabled = !isBusy && _senderVm.TargetDevice is not null && !string.IsNullOrWhiteSpace(TextPayloadBox.Text);
         
         // Lock discovery and selection controls while busy
         DeviceListView.IsEnabled = !isBusy;
@@ -317,58 +325,82 @@ public sealed partial class DevicesPage : Page
         ChooseFoldersButton.IsEnabled = !isBusy;
         ClearAllButton.IsEnabled = !isBusy;
 
-        // Show banner ONLY when we are receiving (to avoid redundancy for the sender)
-        ActiveTransferWarning.IsOpen = isReceiving;
+        ActiveTransferWarning.IsOpen = false;
     }
 
     private void UpdateProgressOverlay()
     {
         UpdateSendButtonState();
-        var isActive = _senderVm.State is SenderState.WaitingForReceiver or SenderState.Transferring;
-        var isCompleted = _senderVm.State is SenderState.Completed;
-        
-        ProgressOverlay.Visibility = (isActive || isCompleted) ? Visibility.Visible : Visibility.Collapsed;
 
-        ProgressTitle.Text = _senderVm.State switch
+        bool isSending = _senderVm.State is SenderState.WaitingForReceiver or SenderState.Transferring;
+        bool isSendCompleted = _senderVm.State is SenderState.Completed;
+        bool isSendFailed = _senderVm.State is SenderState.Failed;
+
+        bool isReceiving = _receiverVm.State is ReceiverState.Receiving;
+        bool isReceiveCompleted = _receiverVm.State is ReceiverState.Completed;
+
+        bool isOverlayActive = isSending || isSendCompleted || isSendFailed || isReceiving || isReceiveCompleted;
+
+        ProgressOverlay.Visibility = isOverlayActive ? Visibility.Visible : Visibility.Collapsed;
+
+        if (isReceiving || isReceiveCompleted)
         {
-            SenderState.WaitingForReceiver => "Waiting for receiver to accept…",
-            SenderState.Transferring => "Sending…",
-            SenderState.Completed => "Sent successfully!",
-            _ => "Sending…"
-        };
-
-        if (_senderVm.State is SenderState.Completed)
-        {
-            // If it was text-only (no files), we can hide immediately as requested
-            bool isTextOnly = _senderVm.SelectedFiles.Count == 0;
-            int delay = isTextOnly ? 0 : 1500;
-
-            _ = Task.Delay(delay).ContinueWith(_ =>
-                DispatcherQueue.TryEnqueue(() => 
-                {
-                    _senderVm.ResetCommand.Execute(null);
-                    DeviceListView.SelectedItem = null;
-                    UpdateSendButtonState();
-                    ProgressOverlay.Visibility = Visibility.Collapsed;
-                }));
+            ProgressTitle.Text = isReceiveCompleted ? "Received successfully!" : "Receiving Files…";
+            ProgressMessage.Text = isReceiveCompleted ? "Transfer complete." : "Please wait until transferring is done.";
+            ProgressFileName.Text = _receiverVm.CurrentFileName;
+            TransferProgress.Value = _receiverVm.ProgressPercent;
+            SpeedText.Text = _receiverVm.SpeedDisplay;
+            EtaText.Text = _receiverVm.EtaDisplay;
+            CancelButton.Visibility = isReceiving ? Visibility.Visible : Visibility.Collapsed;
         }
-        else if (_senderVm.State is SenderState.Failed)
+        else if (isSending || isSendCompleted || isSendFailed)
         {
-            ProgressTitle.Text = "Transfer Failed";
-            ProgressFileName.Text = _senderVm.ErrorMessage;
-            TransferProgress.Value = 0;
-            
-            _ = Task.Delay(3000).ContinueWith(_ =>
-                DispatcherQueue.TryEnqueue(() => 
-                {
-                    _senderVm.ResetCommand.Execute(null);
-                    UpdateSendButtonState();
-                    ProgressOverlay.Visibility = Visibility.Collapsed;
-                }));
-        }
-        else
-        {
-            UpdateSendButtonState();
+            ProgressTitle.Text = _senderVm.State switch
+            {
+                SenderState.WaitingForReceiver => "Waiting for receiver to accept…",
+                SenderState.Transferring => "Sending Files…",
+                SenderState.Completed => "Sent successfully!",
+                SenderState.Failed => "Transfer Failed",
+                _ => "Sending Files…"
+            };
+
+            ProgressMessage.Text = _senderVm.State switch
+            {
+                SenderState.Completed => "Transfer complete.",
+                SenderState.Failed => _senderVm.ErrorMessage,
+                _ => "Please wait until transferring is done."
+            };
+
+            ProgressFileName.Text = _senderVm.State == SenderState.Failed ? _senderVm.ErrorMessage : _senderVm.CurrentFileName;
+            TransferProgress.Value = _senderVm.State == SenderState.Failed ? 0 : _senderVm.ProgressPercent;
+            SpeedText.Text = _senderVm.SpeedDisplay;
+            EtaText.Text = _senderVm.EtaDisplay;
+            CancelButton.Visibility = (isSending && _senderVm.State != SenderState.WaitingForReceiver) ? Visibility.Visible : Visibility.Collapsed;
+
+            if (isSendCompleted)
+            {
+                bool isTextOnly = _senderVm.SelectedFiles.Count == 0;
+                int delay = isTextOnly ? 0 : 1500;
+
+                _ = Task.Delay(delay).ContinueWith(_ =>
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        _senderVm.ResetCommand.Execute(null);
+                        DeviceListView.SelectedItem = null;
+                        UpdateSendButtonState();
+                        ProgressOverlay.Visibility = Visibility.Collapsed;
+                    }));
+            }
+            else if (isSendFailed)
+            {
+                _ = Task.Delay(3000).ContinueWith(_ =>
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        _senderVm.ResetCommand.Execute(null);
+                        UpdateSendButtonState();
+                        ProgressOverlay.Visibility = Visibility.Collapsed;
+                    }));
+            }
         }
     }
 }

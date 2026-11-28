@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
                         // Global overlay for active transfer progress
                         TransferProgressDialog(
                             progressState = transferProgressState,
+                            onCancel = { transferViewModel.cancelTransfer() },
                         )
                     }
                 }

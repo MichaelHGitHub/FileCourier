@@ -234,6 +234,7 @@
             Padding="32">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="16" MinWidth="360">
                 <TextBlock x:Name="ProgressTitle" Text="Sending…" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center"/>
+                <TextBlock x:Name="ProgressMessage" Text="Please wait until transferring is done." Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center"/>
                 <TextBlock x:Name="ProgressFileName" HorizontalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
                 <ProgressBar x:Name="TransferProgress" Minimum="0" Maximum="100" Value="0"/>
                 <Grid>

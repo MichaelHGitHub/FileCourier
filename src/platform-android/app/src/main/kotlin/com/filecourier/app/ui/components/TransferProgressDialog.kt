@@ -12,10 +12,11 @@ import java.util.Locale
 @Composable
 fun TransferProgressDialog(
     progressState: TransferProgressState,
+    onCancel: () -> Unit,
 ) {
     if (progressState is TransferProgressState.Active) {
         AlertDialog(
-            onDismissRequest = { /* Modal dialog: user must wait until transfer completes */ },
+            onDismissRequest = { /* Modal dialog */ },
             title = {
                 Text(
                     text = if (progressState.direction == "Sending") "Sending Files" else "Receiving Files",
@@ -84,7 +85,11 @@ fun TransferProgressDialog(
                 }
             },
             confirmButton = { },
-            dismissButton = null,
+            dismissButton = {
+                TextButton(onClick = onCancel) {
+                    Text("Cancel")
+                }
+            },
         )
     }
 }

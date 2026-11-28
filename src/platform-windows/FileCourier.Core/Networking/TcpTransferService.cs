@@ -64,10 +64,20 @@ public sealed class TcpTransferService : IDisposable
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private bool _disposed;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, CancellationTokenSource> _activeReceiverCts = new();
 
     public TcpTransferService(int tcpPort = DefaultTcpPort) => _tcpPort = tcpPort;
 
     public void SetBandwidthLimit(long bytesPerSecond) => _maxBytesPerSecond = bytesPerSecond;
+
+    public void CancelTransfer(Guid transferId)
+    {
+        if (_activeReceiverCts.TryRemove(transferId, out var cts))
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
 
     public void Start()
     {
@@ -96,6 +106,10 @@ public sealed class TcpTransferService : IDisposable
     private async Task HandleIncomingClientAsync(TcpClient client, CancellationToken ct)
     {
         var transferId = Guid.NewGuid();
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _activeReceiverCts[transferId] = linkedCts;
+        var activeCt = linkedCts.Token;
+
         using var _ = client;
         await using var stream = client.GetStream();
         var senderIp = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
@@ -103,7 +117,7 @@ public sealed class TcpTransferService : IDisposable
         try
         {
             // 1. Read request header
-            var header = await ReadJsonAsync<TransferRequestHeader>(stream, ct);
+            var header = await ReadJsonAsync<TransferRequestHeader>(stream, activeCt);
             if (header is null) return;
 
             // 2. Pre-flight: raise event so UI can ask the user
@@ -117,7 +131,7 @@ public sealed class TcpTransferService : IDisposable
             IncomingTransferRequested?.Invoke(this, args);
             
             // Wait for handler to set decision (up to 60s timeout for safety)
-            var accepted = await Task.WhenAny(args.DecisionTask, Task.Delay(60000, ct)) == args.DecisionTask 
+            var accepted = await Task.WhenAny(args.DecisionTask, Task.Delay(60000, activeCt)) == args.DecisionTask
                            ? await args.DecisionTask 
                            : false;
 
@@ -127,7 +141,7 @@ public sealed class TcpTransferService : IDisposable
                 Status = accepted ? TransferResponseStatus.Accepted : TransferResponseStatus.Rejected,
                 Reason = accepted ? string.Empty : "User declined or timeout"
             };
-            await WriteJsonAsync(stream, response, ct);
+            await WriteJsonAsync(stream, response, activeCt);
 
             if (!args.Accepted) return;
 
@@ -158,7 +172,7 @@ public sealed class TcpTransferService : IDisposable
                 while (fileReceived < fileInfo.FileSize)
                 {
                     // Read chunk header: [4-byte chunk size]
-                    var chunkSizeBytes = await ReadExactAsync(stream, 4, ct);
+                    var chunkSizeBytes = await ReadExactAsync(stream, 4, activeCt);
                     int chunkLen = BitConverter.ToInt32(chunkSizeBytes);
 
                     if (chunkLen == -1)
@@ -170,8 +184,8 @@ public sealed class TcpTransferService : IDisposable
                     }
 
                     // [32-byte SHA-256]
-                    var expectedHash = await ReadExactAsync(stream, 32, ct);
-                    var chunkData = await ReadExactAsync(stream, chunkLen, ct);
+                    var expectedHash = await ReadExactAsync(stream, 32, activeCt);
+                    var chunkData = await ReadExactAsync(stream, chunkLen, activeCt);
 
                     // Verify integrity
                     var actualHash = SHA256.HashData(chunkData);
@@ -182,7 +196,7 @@ public sealed class TcpTransferService : IDisposable
                     {
                         try 
                         {
-                            await fs.WriteAsync(chunkData, ct);
+                            await fs.WriteAsync(chunkData, activeCt);
                         }
                         catch (Exception ex)
                         {
@@ -211,7 +225,7 @@ public sealed class TcpTransferService : IDisposable
                     });
 
                     if (_maxBytesPerSecond > 0)
-                        await ThrottleAsync(chunkLen, _maxBytesPerSecond, ct);
+                        await ThrottleAsync(chunkLen, _maxBytesPerSecond, activeCt);
                 }
 
                 if (fs != null) await fs.DisposeAsync();
@@ -227,6 +241,10 @@ public sealed class TcpTransferService : IDisposable
         catch (Exception ex)
         {
             TransferFailed?.Invoke(this, (transferId, ex.Message));
+        }
+        finally
+        {
+            _activeReceiverCts.TryRemove(transferId, out var removedCts);
         }
     }
 

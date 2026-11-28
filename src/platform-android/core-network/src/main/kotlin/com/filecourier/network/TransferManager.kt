@@ -11,16 +11,28 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.isActive
 import java.security.MessageDigest
 
 class TransferManager {
     private val gson = Gson()
+    private val activeIncomingSockets = ConcurrentHashMap<String, Socket>()
 
     private fun Int.toLE(): Int = Integer.reverseBytes(this)
     private fun Int.fromLE(): Int = Integer.reverseBytes(this)
+
+    fun cancelIncomingTransfer(senderId: String) {
+        val socket = activeIncomingSockets[senderId] ?: return
+        try {
+            socket.close()
+        } catch (e: IOException) {
+            Log.e("TransferManager", "Failed to close incoming transfer from $senderId", e)
+        }
+    }
 
     suspend fun sendPayload(
         host: String,
@@ -118,9 +130,10 @@ class TransferManager {
     suspend fun startListening(
         port: Int,
         onIncomingRequest: suspend (header: TransferRequestHeader) -> Boolean,
-        onFileChunkReceived: suspend (fileName: String, chunk: ByteArray) -> Unit,
-        onFileComplete: suspend (fileName: String) -> Unit,
-        onProgress: (suspend (fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)? = null,
+        onFileChunkReceived: suspend (header: TransferRequestHeader, fileName: String, chunk: ByteArray) -> Unit,
+        onFileComplete: suspend (header: TransferRequestHeader, fileName: String) -> Unit,
+        onProgress: (suspend (header: TransferRequestHeader, fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)? = null,
+        onTransferFailed: (suspend (header: TransferRequestHeader?, error: Exception) -> Unit)? = null,
         onTransferComplete: suspend (header: TransferRequestHeader) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         var serverSocket: ServerSocket? = null
@@ -132,7 +145,7 @@ class TransferManager {
                 val clientSocket = serverSocket.accept()
                 // Launch a new coroutine for each incoming connection to avoid blocking
                 launch {
-                    handleIncomingClient(clientSocket, onIncomingRequest, onFileChunkReceived, onFileComplete, onProgress, onTransferComplete)
+                    handleIncomingClient(clientSocket, onIncomingRequest, onFileChunkReceived, onFileComplete, onProgress, onTransferFailed, onTransferComplete)
                 }
             }
         } catch (e: Exception) {
@@ -145,11 +158,13 @@ class TransferManager {
     private suspend fun handleIncomingClient(
         socket: Socket,
         onIncomingRequest: suspend (header: TransferRequestHeader) -> Boolean,
-        onFileChunkReceived: suspend (fileName: String, chunk: ByteArray) -> Unit,
-        onFileComplete: suspend (fileName: String) -> Unit,
-        onProgress: (suspend (fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)? = null,
+        onFileChunkReceived: suspend (header: TransferRequestHeader, fileName: String, chunk: ByteArray) -> Unit,
+        onFileComplete: suspend (header: TransferRequestHeader, fileName: String) -> Unit,
+        onProgress: (suspend (header: TransferRequestHeader, fileName: String, bytesReceived: Long, totalBytes: Long) -> Unit)?,
+        onTransferFailed: (suspend (header: TransferRequestHeader?, error: Exception) -> Unit)?,
         onTransferComplete: suspend (header: TransferRequestHeader) -> Unit,
     ) = withContext(Dispatchers.IO) {
+        var header: TransferRequestHeader? = null
         try {
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
@@ -160,10 +175,12 @@ class TransferManager {
             input.readFully(headerBytes)
             val headerJson = String(headerBytes, Charsets.UTF_8)
             Log.d("TransferManager", "Received Header: $headerJson")
-            val header = gson.fromJson(headerJson, TransferRequestHeader::class.java)
+            val requestHeader = gson.fromJson(headerJson, TransferRequestHeader::class.java)
+            header = requestHeader
+            activeIncomingSockets[requestHeader.SenderId] = socket
 
             // 2. Ask UI/ViewModel to accept/reject
-            val accepted = onIncomingRequest(header)
+            val accepted = onIncomingRequest(requestHeader)
             
             val response = TransferResponseHeader(
                 Status = if (accepted) 0 else 1, // 0 = Accepted, 1 = Rejected
@@ -180,7 +197,7 @@ class TransferManager {
             }
 
             // 3. Receive Files
-            header.Files?.forEach { fileInfo ->
+            requestHeader.Files?.forEach { fileInfo ->
                 var fileFailed = false
                 var receivedForThisFile = 0L
                 while (receivedForThisFile < fileInfo.FileSize) {
@@ -196,6 +213,7 @@ class TransferManager {
                     
                     val chunkData = ByteArray(chunkLen)
                     input.readFully(chunkData)
+                    if (socket.isClosed) throw IOException("Transfer cancelled by receiver")
                     
                     // Integrity check
                     val actualHash = MessageDigest.getInstance("SHA-256").digest(chunkData)
@@ -203,18 +221,22 @@ class TransferManager {
                         Log.e("TransferManager", "Checksum mismatch for ${fileInfo.FileName}")
                     }
 
-                    onFileChunkReceived(fileInfo.FileName, chunkData)
+                    onFileChunkReceived(requestHeader, fileInfo.FileName, chunkData)
                     receivedForThisFile += chunkLen
-                    onProgress?.invoke(fileInfo.FileName, receivedForThisFile, fileInfo.FileSize)
+                    onProgress?.invoke(requestHeader, fileInfo.FileName, receivedForThisFile, fileInfo.FileSize)
                 }
                 if (!fileFailed) {
-                    onFileComplete(fileInfo.FileName)
+                    if (socket.isClosed) throw IOException("Transfer cancelled by receiver")
+                    onFileComplete(requestHeader, fileInfo.FileName)
                 }
             }
-            onTransferComplete(header)
+            if (socket.isClosed) throw IOException("Transfer cancelled by receiver")
+            onTransferComplete(requestHeader)
         } catch (e: Exception) {
             Log.e("TransferManager", "Error handling incoming client", e)
+            onTransferFailed?.invoke(header, e)
         } finally {
+            header?.let { activeIncomingSockets.remove(it.SenderId, socket) }
             socket.close()
         }
     }

@@ -17,11 +17,13 @@ import com.filecourier.network.TransferManager
 import com.filecourier.network.models.TransferRequestHeader
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -63,9 +65,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var currentReceivingFile: File? = null
     private var currentOutputStream: FileOutputStream? = null
     private var currentTransferId: String? = null
-    
+    private var currentReceivingSenderId: String? = null
+    private var currentSendJob: Job? = null
+
     // Map to track active transfer IDs by SenderId to handle concurrent requests
     private val activeTransfers = mutableMapOf<String, String>()
+    private val cancelledIncomingSenders = ConcurrentHashMap.newKeySet<String>()
     private var activeTransferCount = 0
 
     private fun incrementActiveTransfers() {
@@ -85,6 +90,40 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     init {
         startListeningForTransfers()
+    }
+
+    fun cancelTransfer() {
+        viewModelScope.launch {
+            val activeState = _transferProgress.value
+            val tid = (activeState as? TransferProgressState.Active)?.transferId ?: currentTransferId
+            val isReceiving = activeState is TransferProgressState.Active && activeState.direction == "Receiving"
+
+            if (isReceiving) {
+                currentReceivingSenderId?.let { senderId ->
+                    cancelledIncomingSenders.add(senderId)
+                    transferManager.cancelIncomingTransfer(senderId)
+                }
+            }
+
+            currentSendJob?.cancel()
+            currentSendJob = null
+
+            if (!isReceiving) {
+                try {
+                    currentOutputStream?.close()
+                } catch (e: Exception) {
+                    Log.e("TransferViewModel", "Error closing stream on cancel", e)
+                }
+                currentOutputStream = null
+                currentReceivingFile = null
+            }
+
+            _transferProgress.value = TransferProgressState.Idle
+
+            if (tid != null) {
+                historyDao.updateStatus(tid, "Cancelled")
+            }
+        }
     }
 
     private fun startListeningForTransfers() {
@@ -133,6 +172,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     val accepted = deferred.await()
                     if (accepted) {
                         currentTransferId = tid
+                        currentReceivingSenderId = header.SenderId
+                        cancelledIncomingSenders.remove(header.SenderId)
                         incrementActiveTransfers()
 
                         if (files.isNotEmpty()) {
@@ -158,8 +199,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     }
                     accepted
                 },
-                onFileChunkReceived = { fileName, chunk ->
+                onFileChunkReceived = chunk@{ header, fileName, chunk ->
+                    if (header.SenderId in cancelledIncomingSenders) {
+                        return@chunk
+                    }
                     withContext(Dispatchers.IO) {
+                        if (header.SenderId in cancelledIncomingSenders) {
+                            return@withContext
+                        }
                         try {
                             if (currentReceivingFile?.name != fileName) {
                                 currentOutputStream?.close()
@@ -205,7 +252,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                 },
-                onFileComplete = { fileName ->
+                onFileComplete = fileComplete@{ header, fileName ->
+                    if (header.SenderId in cancelledIncomingSenders) {
+                        return@fileComplete
+                    }
                     val savedFile = currentReceivingFile
                     Log.d("TransferViewModel", "Completed receiving $fileName. Saved to: ${savedFile?.absolutePath}")
                     
@@ -251,7 +301,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         Log.e("TransferViewModel", "Error closing stream for $fileName", e)
                     }
                 },
-                onProgress = { fileName, bytesReceived, fileTotalBytes ->
+                onProgress = progress@{ header, fileName, bytesReceived, _ ->
+                    if (header.SenderId in cancelledIncomingSenders) {
+                        return@progress
+                    }
                     val overallTransferred = receivingAccumulatedBytes + bytesReceived
                     val totalSize = receivingTotalBytes
                     val progress = if (totalSize > 0) (overallTransferred.toFloat() / totalSize).coerceIn(0f, 1f) else 0f
@@ -267,11 +320,45 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         progress = progress,
                     )
                 },
+                onTransferFailed = { header, error ->
+                    Log.w("TransferViewModel", "Transfer failed or cancelled by remote sender", error)
+                    val senderId = header?.SenderId
+                    val tid = if (senderId != null) activeTransfers.remove(senderId) else currentTransferId
+                    if (tid != null) {
+                        viewModelScope.launch {
+                            historyDao.updateStatus(tid, "Cancelled")
+                            decrementActiveTransfers()
+                        }
+                    }
+                    if (senderId != null) {
+                        cancelledIncomingSenders.remove(senderId)
+                        if (currentReceivingSenderId == senderId) {
+                            currentReceivingSenderId = null
+                            if (currentTransferId == tid) currentTransferId = null
+                        }
+                    }
+
+                    try {
+                        currentOutputStream?.close()
+                    } catch (ex: Exception) {
+                        Log.e("TransferViewModel", "Error closing output stream on failure", ex)
+                    }
+                    currentOutputStream = null
+                    currentReceivingFile = null
+
+                    _transferProgress.value = TransferProgressState.Idle
+                },
             ) { header ->
                 Log.d("TransferViewModel", "Transfer session completed for ${header.SenderName}")
-                activeTransfers.remove(header.SenderId)?.let { tid ->
+                val tid = activeTransfers.remove(header.SenderId)
+                cancelledIncomingSenders.remove(header.SenderId)
+                if (currentReceivingSenderId == header.SenderId) {
+                    currentReceivingSenderId = null
+                    if (currentTransferId == tid) currentTransferId = null
+                }
+                tid?.let {
                     viewModelScope.launch {
-                        historyDao.updateStatus(tid, "Completed")
+                        historyDao.updateStatus(it, "Completed")
                         decrementActiveTransfers()
                     }
                 }
@@ -313,7 +400,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             val record = TransferHistoryRecord(
                 transferId = tid,
                 counterpartyId = targetId,
-                counterpartyName = "Remote Device", // We should ideally pass the name here
+                counterpartyName = "Remote Device",
                 direction = "Sent",
                 itemName = "Text Message",
                 itemPath = "",
@@ -339,7 +426,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun sendFilePayload(host: String, port: Int, targetId: String, uris: List<Uri>) {
-        viewModelScope.launch {
+        currentSendJob = viewModelScope.launch {
             val context = getApplication<Application>()
             val tempFiles = mutableListOf<File>()
             val tid = UUID.randomUUID().toString()
@@ -418,7 +505,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     port = port,
                     header = header,
                     filesToTransfer = tempFiles,
-                    onProgress = { fileName, sent, total -> 
+                    onProgress = { fileName, sent, _ ->
                         val overallTransferred = sendingAccumulatedBytes + sent
                         val progress = if (totalSize > 0) (overallTransferred.toFloat() / totalSize).coerceIn(0f, 1f) else 0f
 
